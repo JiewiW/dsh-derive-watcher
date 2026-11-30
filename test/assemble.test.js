@@ -302,6 +302,41 @@ test("agent/pre-step：空账本会话 → 透传不注入（无内容可注入�
 	assert.equal(decision.messages.length, 1, "无账本内容时保持原样");
 });
 
+test("agent/pre-step：账本非空但过滤后四区全空 → 不注入纯表头（回归：首次 mark 空注入）", async () => {
+	const sid = "test-assemble-header-only";
+	const store = createJourneyStore({ root: tempRoot, emit: () => {}, log: () => {} });
+	// 模拟首次 subtodo_mark 落账：kind=decision、step=1，非 plan/hypothesis → 不进目标区。
+	const r = store.appendEntry(sid, {
+		turn: 1, step: 1, sourceMessageId: "first-mark", kind: "decision",
+		summary: "完成首次打点：定位注入触发链", detail: "下一步承诺：验证空表头", artifacts: [], supersedes: [], novelty: "new"
+	});
+	assert.equal(r.ok, true);
+	const [onPreStep] = ctx.handlers.get("agent/pre-step");
+	const next = async () => ({ kind: "enter", messages: [{ role: "user", content: "existing" }] });
+	// currentStep=1，excludeRecentSteps=2 → step=1 落在排除窗口内，四区全空。
+	const decision = await onPreStep(
+		{ agent: { session: { id: sid } }, turn: 1, step: 1, messages: [] }, next
+	);
+	assert.equal(decision.messages.length, 1, "纯表头不得注入");
+	assert.equal(decision.messages[0].content, "existing", "原样透传，无插件文本");
+});
+
+test("agent/pre-step：同一账本在 step 移出排除窗口后恢复注入（注入水位未被空注入推进）", async () => {
+	const sid = "test-assemble-header-only";
+	const [onPreStep] = ctx.handlers.get("agent/pre-step");
+	const textOf = async (step) => {
+		const decision = await onPreStep(
+			{ agent: { session: { id: sid } }, turn: 1, step, messages: [] },
+			async () => ({ kind: "enter", messages: [] })
+		);
+		return decision.messages.map((m) => m.content?.[0]?.text ?? "").join("\n");
+	};
+	// 上一次 step=1 的空注入不应推进水位；step=4 时 step=1 已移出排除窗口。
+	const injected = await textOf(4);
+	assert.ok(injected.includes("first-mark") || injected.includes("完成首次打点"), "移出窗口后应注入该 mark 结论");
+	assert.ok(injected.includes("【语义旅程"), "注入内容含正式表头");
+});
+
 test("P2-21②：enableInjection=false 封住投递通道（含警示，不注入任何插件文本）", async () => {
 	let res = fakeRes();
 	await ctx.routes[0].handler(postReq({
