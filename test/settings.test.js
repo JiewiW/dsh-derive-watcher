@@ -11,10 +11,11 @@ import {
 	applyRuntimeSettings, applyRuntimeSettingsLenient, firstRunGuards, makeSettingsStore
 } from "../lib/settings.js";
 
-test("DEFAULT_SETTINGS：44 键全量与首发态（含小结模型/超时三键）", () => {
-	assert.equal(Object.keys(DEFAULT_SETTINGS).length, 44);
+test("DEFAULT_SETTINGS：45 键全量与首发态（含小结模型/超时三键）", () => {
+	assert.equal(Object.keys(DEFAULT_SETTINGS).length, 45);
 	assert.equal(DEFAULT_SETTINGS.enableJourney, true);
 	assert.equal(DEFAULT_SETTINGS.enableInjection, true);
+	assert.equal(DEFAULT_SETTINGS.enableSubtodoSemantic, true); // v0.5.0：subtodo_mark 唯一语义源默认开
 	assert.equal(DEFAULT_SETTINGS.enableStall3Reject, false);
 	assert.equal(DEFAULT_SETTINGS.enableStall2Deny, true); // 首发态已改为默认 true（注入通道开启，联动成立）
 	assert.equal(DEFAULT_SETTINGS.maxConcurrency, 1);
@@ -22,7 +23,7 @@ test("DEFAULT_SETTINGS：44 键全量与首发态（含小结模型/超时三键
 	assert.equal(DEFAULT_SETTINGS.recentN, 8);
 	assert.equal(DEFAULT_SETTINGS.injectionObjectiveLimit, 3); // 目标区只注入最近 3 条，防无界累积吃穿预算
 	assert.equal(DEFAULT_SETTINGS.injectionDeadEndLimit, 3);
-	assert.equal(DEFAULT_SETTINGS.enableReasoningJourney, true);
+	assert.equal(DEFAULT_SETTINGS.enableReasoningJourney, false); // v0.5.0 默认休眠
 	assert.equal(DEFAULT_SETTINGS.reasoningRecentN, 8);
 	assert.equal(DEFAULT_SETTINGS.reasoningStallWatchSteps, 6);
 	assert.equal(DEFAULT_SETTINGS.reasoningStallWatchWindowSec, 300);
@@ -31,9 +32,9 @@ test("DEFAULT_SETTINGS：44 键全量与首发态（含小结模型/超时三键
 	assert.equal(DEFAULT_SETTINGS.lexicalThreshold, 0.8); // 改进②：词法相似度阈值（小数键）
 	assert.equal(DEFAULT_SETTINGS.enableLexicalStallCount, false); // 改进①：词法重复计入升级关
 	assert.equal(DEFAULT_SETTINGS.lexicalStallSteps, 0); // 改进⑤：独立词法复读警告阈值（0=关）
-	assert.equal(DEFAULT_SETTINGS.stall1Steps, 3);
-	assert.equal(DEFAULT_SETTINGS.stall2Steps, 6);
-	assert.equal(DEFAULT_SETTINGS.stall3Steps, 10);
+	assert.equal(DEFAULT_SETTINGS.stall1Steps, 2); // v0.5.0 重标定 2/3/5
+	assert.equal(DEFAULT_SETTINGS.stall2Steps, 3);
+	assert.equal(DEFAULT_SETTINGS.stall3Steps, 5);
 	assert.equal(DEFAULT_SETTINGS.retentionDays, 30);
 	assert.equal(DEFAULT_SETTINGS.escapeClosingTags, true);
 	// 静默中断分组（C1–C8，键名与默认值逐字照计划书 §6 表）
@@ -49,7 +50,7 @@ test("DEFAULT_SETTINGS：44 键全量与首发态（含小结模型/超时三键
 });
 
 test("SETTINGS_SCHEMA 覆盖全部键（GET 返回 schema 的内容保证）", () => {
-	assert.equal(SETTINGS_SCHEMA.length, 44);
+	assert.equal(SETTINGS_SCHEMA.length, 45);
 	for (const key of Object.keys(DEFAULT_SETTINGS)) {
 		assert.ok(SETTINGS_SCHEMA.some((c) => c.key === key), `schema 缺键 ${key}`);
 	}
@@ -86,6 +87,12 @@ test("reasoning 四键：越界 clamp / 非法回退 / 布尔收敛", () => {
 	assert.equal(coerceSetting("enableReasoningJourney", false).value, false);
 	assert.equal(coerceSetting("enableReasoningJourney", "true").value, true);
 	assert.equal(coerceSetting("enableReasoningJourney", 0).value, false);
+	// v0.5.0 新增布尔键 enableSubtodoSemantic
+	assert.equal(coerceSetting("enableSubtodoSemantic", true).value, true);
+	assert.equal(coerceSetting("enableSubtodoSemantic", "true").value, true);
+	assert.equal(coerceSetting("enableSubtodoSemantic", false).value, false);
+	assert.equal(coerceSetting("enableSubtodoSemantic", 0).value, false);
+	assert.equal(coerceSetting("enableSubtodoSemantic", undefined).value, true);
 });
 
 test("validateSettings：reasoning stall 键不挂 enableInjection 联动（仅提示）", () => {
@@ -212,7 +219,7 @@ test("applyRuntimeSettingsLenient：阈值倒挂回退三键，其余配置保�
 		...DEFAULT_SETTINGS, stall1Steps: 6, stall2Steps: 3, stall3Steps: 10, storagePath: "/keep2"
 	});
 	assert.equal(r.errors.length, 0);
-	assert.deepEqual([r.settings.stall1Steps, r.settings.stall2Steps, r.settings.stall3Steps], [3, 6, 10]);
+	assert.deepEqual([r.settings.stall1Steps, r.settings.stall2Steps, r.settings.stall3Steps], [2, 3, 5]);
 	assert.equal(r.settings.storagePath, "/keep2");
 });
 

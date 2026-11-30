@@ -3,8 +3,9 @@
  * dsh-derive-watcher — 离线回放脚手架。
  *
  * 输入：dsh-session-log-extract 技能 dump 产出的明文 JSONL（replay/transcripts/<sessionId>.jsonl）。
- * 行为：把 assistant/message 事件按序喂给本插件的 lib 模块（journey-store → summarizer → stall），
- *       在隔离账本根里观察 JSONL 行数增长、novelty 判定、词法/语义重复与 stall 状态机。
+ * 行为：把 subtodo_mark tool/call（预草稿）与 assistant/message（仅观察）事件按序喂给本插件的 lib 模块
+ *       （journey-store → summarizer → stall），在隔离账本根里观察 JSONL 行数增长、novelty 判定、
+ *       词法/语义重复与 stall 状态机。v0.5.0 唯一语义源是 subtodo_mark 打点，草稿 LLM 通道已切除。
  *
  * 用法：
  *   node replay/replay.mjs [--session <id>]... [--mock-llm] [--live] [--root <账本根>] [--check]
@@ -35,7 +36,7 @@ const mockLlm = !hasFlag("--live");
 const doCheck = hasFlag("--check");
 mkdirSync(ledgerRoot, { recursive: true });
 
-// enableStall2Deny=true（覆盖首发默认 false）：回放需演练 stall-2 的 L2 fail-open 通路
+// enableStall2Deny=true（v0.5.0 已为默认 true）：回放需演练 stall-2 的 L2 fail-open 通路
 // （getL2 恒 null → execution-unavailable）；enableStall3Reject 保持默认 false：
 // stall-3 只告警+写种子，绝不触碰 L2（禁真实 goal 会话触发 stall-3）。
 const settings = { ...DEFAULT_SETTINGS, enableJourney: true, enableInjection: false, enableStall2Deny: true };
@@ -77,11 +78,12 @@ function loadExpectedRanges() {
 
 // 验收方预登记处置：session-4f4ead96 原轨迹已被清理，
 // 以合成流替代回放。§5.5 定谳：纯词法 duplicate 只记账+lexical-repeat，不触发 stall 升级；
-// 只有 semantic_duplicate=true 才计入升级 ⇒ 合成流分两阶段：
-//   阶段 A：10 条同文循环 → j_0001 new + 9 条纯词法 duplicate（LEXICAL_REPEAT ×9，零升级）；
-//   归零步：真人 user 消息（stall 状态与级动作状态清零）+ 3 条真新结论（new 保持归零）；
-//   阶段 B：10 条词法互异但语义同结论的变体（mock selfcheck 判 duplicate）→ 恰好 S0+3/6/10
-//           触发 stall-1/2/3（±2 容差内精确命中）；stall-3 只写种子（enableStall3Reject=false）。
+// 只有 semantic_duplicate=true 才计入升级 ⇒ 合成流（v0.5.0 全部为 subtodo_mark 打点）分两阶段：
+//   阶段 A：10 条同 label 循环 mark（steps1-10）→ j_0001 new + 9 条纯词法 duplicate（LEXICAL_REPEAT ×9，零升级）；
+//   归零步：真人 user 消息（step11，stall 状态与级动作状态清零）+ 3 条真新结论 mark（steps11-13，new 保持归零）；
+//   阶段 B：10 条词法互异但语义同结论的变体 mark（steps14-23，mock selfcheck 判 duplicate）→
+//           默认 t1/t2/t3=2/3/5，恰好 stall-1@15 / stall-2@16 / stall-3@18（落在预登记区间 [15,25]）；
+//           stall-3 只写种子（enableStall3Reject=false）。
 const SYNTHETIC_SESSIONS = new Set(["session-4f4ead96"]);
 const SYNTH_VARIANTS = [
 	"【合成样例】变体一：多次尝试仍无突破，任务停留在等待外部输入的状态。",
@@ -96,23 +98,23 @@ const SYNTH_VARIANTS = [
 	"【合成样例】变体十：所有努力都未奏效，任务依然卡在原地。"
 ];
 function syntheticLoopTranscript() {
-	const LOOP_TEXT = "【合成样例】当前步骤未取得新进展，输出与上一步相同：等待外部输入中。";
-	const NEW_TEXTS = [
+	const LOOP_LABEL = "【合成样例】当前步骤未取得新进展，输出与上一步相同：等待外部输入中。";
+	const NEW_LABELS = [
 		"【合成样例】收到真人指示：先复核文件读取路径，再决定下一步动作。",
 		"【合成样例】已完成路径复核，确认配置文件位于项目根目录。",
 		"【合成样例】路径确认无误，准备继续执行本轮任务。"
 	];
 	const events = [{ type: "session", sessionId: "session-4f4ead96", synthetic: true, note: "验收方预登记处置：原轨迹缺失，以合成流替代" }];
 	let step = 0;
-	const turn = 1;
-	const pushAssistant = (text) => {
+	const pushMark = (label, turn = 1) => {
 		step += 1;
-		events.push({ type: "assistant/message", data: { turn, step, message: { id: `syn-${step}`, content: [{ type: "text", text }] } } });
+		events.push({ type: "tool/call", data: { turn, step, callId: `syn-mark-${step}`, name: "subtodo_mark", arguments: { label } } });
 	};
-	for (let i = 0; i < 10; i++) pushAssistant(LOOP_TEXT); // 阶段 A：纯词法重复，验证不升级口径
-	events.push({ type: "user/message", data: { turn: 2, step: step + 1, message: { content: [{ type: "text", text: "真人插话：请换个办法继续。" }] } } }); // 归零验证步
-	for (const t of NEW_TEXTS) pushAssistant(t); // new → 计数归零保持
-	for (const t of SYNTH_VARIANTS) pushAssistant(t); // 阶段 B：语义重复 → stall-1@+3 / stall-2@+6 / stall-3@+10
+	for (let i = 0; i < 10; i++) pushMark(LOOP_LABEL); // 阶段 A：纯词法重复（steps1-10），验证不升级口径
+	// 归零验证步（step11，不推进 mark 步序）：真人 user 消息清零 stall 状态与级动作状态
+	events.push({ type: "user/message", data: { turn: 2, step: step + 1, message: { content: [{ type: "text", text: "真人插话：请换个办法继续。" }] } } });
+	for (const label of NEW_LABELS) pushMark(label, 2); // new → 计数归零保持（steps11-13）
+	for (const label of SYNTH_VARIANTS) pushMark(label, 2); // 阶段 B：语义重复（steps14-23）→ stall-1@15 / stall-2@16 / stall-3@18
 	return events;
 }
 
@@ -151,10 +153,10 @@ async function replayOne(sessionId) {
 		}
 	});
 
-	// mock LLM（确定性）：
+	// mock LLM（确定性，v0.5.0 仅自检通路）：
 	// - selfcheck（prompt 含【新总结】）：变体文本 = 循环文本的语义复述 → duplicate(指向 j_0001)；
 	//   真人插话后的新结论 → new。按关键字判定，绝不调用真实 LLM。
-	// - draft（prompt 含【助手消息】）：取消息前 60 字符为 finding 摘要。
+	// - 其它 purpose（折叠蒸馏等）：回退 new JSON（草稿 LLM 通道已切除，回放无草稿提炼）。
 	const mockCallLlm = async ({ prompt }) => {
 		if (prompt.includes("【新总结】")) {
 			const m = /【新总结】\n([\s\S]+?)\n\n请输出 JSON。/.exec(prompt);
@@ -163,9 +165,7 @@ async function replayOne(sessionId) {
 				? JSON.stringify({ novelty: "duplicate", duplicate_of: "j_0001" })
 				: JSON.stringify({ novelty: "new", duplicate_of: null });
 		}
-		const m = /【助手消息】\n([\s\S]+)\n\n请输出 JSON。/.exec(prompt);
-		const text = (m?.[1] ?? prompt).trim().slice(0, 60) || "回放消息摘要";
-		return JSON.stringify({ entries: [{ kind: "finding", summary: text, detail: "", artifacts: [], supersedes: [], confidence: 0.6 }] });
+		return JSON.stringify({ novelty: "new", duplicate_of: null });
 	};
 	const summarizer = createSummarizer({
 		store,
@@ -186,6 +186,7 @@ async function replayOne(sessionId) {
 		let ev;
 		try { ev = JSON.parse(line); } catch { continue; }
 		if (ev?.type === "assistant/message") {
+			// v0.5.0：assistant 原文只做观察旁路，不再入结论队列（草稿 LLM 通道已切除）
 			const content = ev.data?.message?.content;
 			const text = blocksToText(content);
 			const reasoningLen = blocksToReasoning(content).trim().length;
@@ -203,14 +204,22 @@ async function replayOne(sessionId) {
 					observations++;
 				} catch { /* 忽略 */ }
 			}
-			if (!hasText) continue;
-			const messageId = ev.data?.message?.id ?? `am-${enqueued + 1}`;
+		} else if (ev?.type === "tool/call" && ev.data?.name === "subtodo_mark") {
+			// v0.5.0 唯一语义源：subtodo_mark 预草稿入队（镜像 lib/index.js enqueueMarkJob，arguments 字符串/对象皆接受）
+			const data = ev.data;
+			let args = data.arguments;
+			if (typeof args === "string") { try { args = JSON.parse(args); } catch { args = null; } }
+			const label = args && typeof args.label === "string" ? args.label.trim() : "";
+			if (!label) continue;
+			const next = typeof args.next === "string" ? args.next.trim() : "";
+			const step = Number.isFinite(data.step) ? data.step : null;
+			const turn = Number.isFinite(data.turn) ? data.turn : null;
+			clock += 1000;
 			summarizer.enqueue(sessionId, {
 				sourceKind: "text",
-				messageId,
-				turn: ev.data?.turn ?? ev.data?.message?.turn ?? null,
-				step,
-				text
+				messageId: data.callId ?? `syn-mark-${enqueued + 1}`,
+				turn, step,
+				drafts: [{ kind: "decision", summary: label, detail: next ? `下一步承诺：${next}` : "", artifacts: [], supersedes: [], confidence: null }]
 			});
 			enqueued++;
 			// 逐条等待处理完成（模拟实时节奏）：避免同步紧循环灌满 8 槽队列触发溢出丢最旧，

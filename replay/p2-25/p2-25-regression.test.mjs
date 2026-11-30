@@ -15,12 +15,13 @@
  *      工具结果 additionalContexts 不再驱动额外 step。
  *   ② P0-2/P0-8：真实键名 stallWatchSteps/stallWatchWindowSec（3/300）；reasoning-only
  *      step 计入观察账本；注入时钟推进 300s 触发 wall-clock stall-1；结论通道单列
- *      （reasoning-only 不入结论队列，此为期望行为，断言通过）。
+ *      （v0.5.0 mark 预草稿唯一语义源，无 drafts 的任务拒入结论队列，此为期望行为，断言通过）。
  *   ③ P0-5：事故 6 笔拦截实参全判放行（6 个 test）。
  *   ④ P0-5：两次插件自 deny 不产生 G2-B。
- *   ⑤ P0-3：顶层 {"entries":[]} 合法空 → gaps=0、无 gap 事件、水位推进；嵌套/畸形负对照才记 gap。
+ *   ⑤ P0-3：合法空 drafts → gaps=0、无 gap 事件、水位推进；队列溢出负对照才记 gap（grade=overflow）。
  *   ⑥ FIX-01/P0：真实 apply 下 {source:{plugin:"x"}} 直挂 user/message 不清零 stall；
- *      负对照 {source:{surface:"gui"}} 必须清零。
+ *      负对照 {source:{surface:"gui"}} 必须清零。mark 驱动（默认 t1=2/t2=3）：3 条 mark=1 new+2 dup
+ *      升 stall-1，续 2 条 dup 升 stall-2；gui 清零后重计 2 条再发 stall-1。
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -30,7 +31,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
-	buildToolResult, buildToolCall, buildAssistantMessage, buildUserMessage,
+	buildToolResult, buildToolCall, buildUserMessage,
 	GOVERNOR_PLUGIN_ID
 } from "./fixtures/event-shapes.mjs";
 import { INCIDENT_INTERCEPTIONS } from "./fixtures/incident-args.mjs";
@@ -256,17 +257,17 @@ test("assertion-② reasoning-only 计入观察账本 + 注入时钟推进 300s 
 		// 注：任务书称载荷含 barrenRun；实现（lib/stall.js:111-115）载荷字段为 stallCount，
 		// barrenRun 仅出现在 :115 的日志文案中，故行为断言以 stallCount/spanMs 为准。
 
-		// ── 子断言 D（结论通道单列，期望通过）：reasoning-only/空文本不入正式结论队列 ──
-		// lib/index.js:483 `if (!hasText) return;` + summarizer.enqueue 空文本拒收，
-		// 是期望的通道分离行为：reasoning 只进观察账本，不污染结论 entry。
+		// ── 子断言 D（结论通道单列，期望通过）：无预草稿 drafts 的任务不入正式结论队列 ──
+		// v0.5.0 唯一语义源是 subtodo_mark 预草稿（drafts 数组）；助手原文/推理原文不再入结论队列。
+		// summarizer.enqueue 对缺失 drafts 的任务拒收，是期望的通道分离行为：reasoning 只进观察账本。
 		const summarizer = createSummarizer({
 			store, emit: (n, p) => events.push({ n, p }), log: noopLog,
 			getSettings: () => DEFAULT_SETTINGS,
-			callLlm: async () => JSON.stringify({ entries: [] }),
+			callLlm: async () => null,
 			onSummarized: () => {}, onGap: () => {}
 		});
-		const enq = summarizer.enqueue("s2", { messageId: "m-reasoning", turn: 1, step: 1, text: "   " });
-		assert.equal(enq.queued, false, "纯 reasoning/空文本不入结论队列（结论通道单列，通过）");
+		const enq = summarizer.enqueue("s2", { sourceKind: "text", messageId: "m-reasoning", turn: 1, step: 1 });
+		assert.equal(enq.queued, false, "无预草稿 drafts 不入结论队列（mark 预草稿唯一语义源，通过）");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
@@ -307,10 +308,10 @@ test("assertion-④ 两次插件自 deny 不产生 G2-B 拦截", () => {
 });
 
 // ════════════════════════════════════════════════════════════════════
-// 断言⑤ 合法顶层 {"entries":[]} 不 gap、水位推进；嵌套/畸形负对照才记 gap（P0-3）
+// 断言⑤ 合法空 drafts 不 gap、水位推进；队列溢出负对照才记 gap（P0-3，v0.5.0 mark 驱动）
 // ════════════════════════════════════════════════════════════════════
-test("assertion-⑤ 合法空 entries 不 gap 且推进水位；嵌套畸形才记 gap", async () => {
-	// ── 正例：顶层 {"entries":[]}（summarizer.draftParse 只认顶层 parsed.entries，lib/summarizer.js:90-96）──
+test("assertion-⑤ 合法空 drafts 不 gap 且推进水位；队列溢出负对照才记 gap", async () => {
+	// ── 正例：drafts:[]（合法空预草稿）→ 推水位、不记 gap、不降级、无事件 ──
 	const rootOk = mkTmpRoot("dsw-p225-five-ok-");
 	try {
 		const events = [];
@@ -321,45 +322,56 @@ test("assertion-⑤ 合法空 entries 不 gap 且推进水位；嵌套畸形才�
 			emit: (n, p) => events.push({ n, p }),
 			log: noopLog,
 			getSettings: () => DEFAULT_SETTINGS,
-			callLlm: async () => JSON.stringify({ entries: [] }), // 合法顶层空 entries
+			callLlm: async () => null, // 合法空 drafts 无候选、不调 LLM
 			onSummarized: () => {},
 			onGap: (sid, meta) => gaps.push({ sid, ...meta })
 		});
-		summarizer.enqueue("s5", { sourceKind: "text", messageId: "m1", turn: 1, step: 2, text: "有助手内容但无新结论的一步" });
+		summarizer.enqueue("s5", { sourceKind: "text", messageId: "m1", turn: 1, step: 2, drafts: [] });
 		await summarizer.flush(); // setImmediate 排空，不使用定时器
 
-		assert.equal(gaps.length, 0, "合法空 entries 不得记 onGap");
+		assert.equal(gaps.length, 0, "合法空 drafts 不得记 onGap");
 		assert.equal(store.readAllLines("s5").filter((l) => l.type === "gap").length, 0, "账本无 gap 行");
 		assert.ok(!events.some((e) => e.n === EVT.SUMMARIZER_DEGRADED), "事件流不得含 summarizer-degraded");
-		assert.equal(store.loadWatermark("s5").lastStepSeq, 2, "合法空 entries 必须推进结论水位到 step2");
+		assert.equal(store.loadWatermark("s5").lastStepSeq, 2, "合法空 drafts 必须推进结论水位到 step2");
 		assert.equal(summarizer.stats().degraded, 0, "degraded 计数为 0");
 	} finally {
 		rmSync(rootOk, { recursive: true, force: true });
 	}
 
-	// ── 负对照：嵌套/畸形 {"draft":{"entries":[]}} → 草稿解析失败、重试 1 次仍畸形 → 恰好 1 条 gap ──
+	// ── 负对照（夹具改造）：草稿 LLM 通道已切除，畸形草稿不再产生 gap；改用队列溢出负对照 ──
+	// 种子候选让 selfcheck 触发（gated callLlm），10 条 mark 灌满 8 槽队列 → 丢最旧恰好 1 条 gap(overflow)。
+	// 注意：溢出只 appendGap + emitDegraded，不调 onGap，故断言以账本 gap 行与事件为准。
 	const rootBad = mkTmpRoot("dsw-p225-five-bad-");
+	let releaseBad;
+	const gateBad = new Promise((r) => { releaseBad = r; });
 	try {
 		const badEvents = [];
-		const badGaps = [];
 		const badStore = createJourneyStore({ root: rootBad, emit: (n, p) => badEvents.push({ n, p }), log: noopLog });
 		const badSummarizer = createSummarizer({
 			store: badStore,
 			emit: (n, p) => badEvents.push({ n, p }),
 			log: noopLog,
 			getSettings: () => DEFAULT_SETTINGS,
-			callLlm: async () => JSON.stringify({ draft: { entries: [] } }), // 嵌套：顶层无 entries 数组 → 畸形
+			callLlm: async () => { await gateBad; return JSON.stringify({ novelty: "new", duplicate_of: null }); },
 			onSummarized: () => {},
-			onGap: (sid, meta) => badGaps.push({ sid, ...meta })
+			onGap: () => {}
 		});
-		badSummarizer.enqueue("s5", { sourceKind: "text", messageId: "m2", turn: 1, step: 1, text: "另一条助手内容" });
+		badStore.appendEntry("s5", { turn: 0, step: 0, kind: "finding", summary: "溢出负对照种子结论", novelty: "new" }, "text");
+		for (let i = 1; i <= 10; i++) {
+			badSummarizer.enqueue("s5", {
+				sourceKind: "text", messageId: `m${i}`, turn: 1, step: i,
+				drafts: [{ kind: "decision", summary: `溢出负对照第${i}号独立结论`, detail: "", artifacts: [], supersedes: [], confidence: null }]
+			});
+		}
+		const badGapLines = badStore.readAllLines("s5").filter((l) => l.type === "gap");
+		assert.equal(badGapLines.length, 1, "队列溢出必须恰好记 1 条 gap");
+		assert.equal(badGapLines[0].grade, "overflow", "溢出 gap 带 grade=overflow");
+		assert.ok(badEvents.some((e) => e.n === EVT.SUMMARIZER_DEGRADED), "溢出必须发 summarizer-degraded 事件");
+		assert.equal(badSummarizer.stats().dropped, 1, "恰好丢弃 1 条最旧");
+		releaseBad();
 		await badSummarizer.flush();
-
-		assert.equal(badGaps.length, 1, "畸形草稿（重试 1 次后仍无效）必须恰好记 1 次 gap");
-		assert.equal(badStore.readAllLines("s5").filter((l) => l.type === "gap").length, 1, "账本恰好 1 条 gap 行");
-		assert.ok(badEvents.some((e) => e.n === EVT.SUMMARIZER_DEGRADED), "畸形必须发 summarizer-degraded 事件");
-		assert.equal(badSummarizer.stats().retried, 1, "畸形草稿重试恰好 1 次");
 	} finally {
+		releaseBad?.();
 		rmSync(rootBad, { recursive: true, force: true });
 	}
 });
@@ -368,8 +380,9 @@ test("assertion-⑤ 合法空 entries 不 gap 且推进水位；嵌套畸形才�
 // 断言⑥ source.plugin 直挂 user/message 不清零 stall；gui 真人形状负对照清零（FIX-01，行为级）
 // ════════════════════════════════════════════════════════════════════
 
-// 四条彼此词法不相似的中文结论（MinHash Jaccard 远低于 0.8 词法阈），
-// selfcheck 恒判与首条 j_0001 语义重复 → 第 2/3/4 条依次计 semantic stall 1/2/3。
+// 彼此词法不相似的中文结论（MinHash Jaccard 远低于 0.8 词法阈），作为 subtodo_mark 的 label。
+// v0.5.0 mark 驱动：selfcheck 恒判与首条 j_0001 语义重复 → 3 条 mark=1 new+2 dup 升 stall-1（t1=2），
+// 续 2 条 dup 计到 3 升 stall-2（t2=3）；gui 清零后重计 2 条再发 stall-1。
 const DRAFT_SUMMARIES = [
 	"内核退出闸门必须对 abort-turn 无条件终止本轮循环",
 	"观察账本需要独立记录纯推理步骤的推理字符长度",
@@ -380,24 +393,17 @@ const DRAFT_SUMMARIES = [
 	"外部记忆源以纯链接模式接入不转抄对方文件内容"
 ];
 
-/** mock 宿主 llm：llm.stream 异步迭代产出 text-delta 块（形状见 test/summarizer.test.js:291-301）。 */
+/** mock 宿主 llm（v0.5.0 仅自检通路）：llm.stream 异步迭代产出 text-delta 块。
+ *  草稿 LLM 通道已切除，唯一 LLM 调用是 mark 级新颖性自检；恒判与首条 j_0001 语义重复。 */
 function makeReplayLlm() {
 	const llm = {
-		draftCount: 0,
+		selfcheckCount: 0,
 		supportsJsonMode: () => false,
 		stream(opts) {
 			const purpose = opts?.purpose ?? "";
 			return (async function* generate() {
-				let text;
-				if (purpose.startsWith("semantic-watcher/draft")) {
-					const i = llm.draftCount;
-					llm.draftCount += 1;
-					const summary = DRAFT_SUMMARIES[Math.min(i, DRAFT_SUMMARIES.length - 1)];
-					text = JSON.stringify({ entries: [{ kind: "finding", summary, detail: "", artifacts: [], confidence: 0.8 }] });
-				} else {
-					// selfcheck/selfcheck-retry 及其它 purpose：恒判与首条语义重复
-					text = JSON.stringify({ novelty: "duplicate", duplicate_of: "j_0001" });
-				}
+				if (String(purpose).includes("selfcheck")) llm.selfcheckCount += 1;
+				const text = JSON.stringify({ novelty: "duplicate", duplicate_of: "j_0001" });
 				yield { type: "text-delta", index: 0, text };
 			})();
 		}
@@ -441,16 +447,17 @@ async function setupWatcherInstance(sessionId) {
 	};
 }
 
-/** 发 4 条 model assistant/message（1 条 new + 3 条语义重复）→ stall level:1。 */
+/** 发 3 条 subtodo_mark tool/call（1 条 new + 2 条语义重复）→ stall level:1（默认 t1=2）。 */
 async function driveToStall1(harness) {
-	for (let step = 1; step <= 4; step += 1) {
-		harness.fire(buildAssistantMessage({
-			turn: 1, step,
-			text: `助手正文第 ${step} 段：${DRAFT_SUMMARIES[step - 1]}`
+	for (let step = 1; step <= 3; step += 1) {
+		harness.fire(buildToolCall({
+			turn: 1, step, callId: `mark-${step}`, name: "subtodo_mark",
+			arguments: { label: DRAFT_SUMMARIES[step - 1] }
 		}));
-		assert.ok(await waitUntil(() => harness.llm.draftCount >= step), `step${step} 草稿应被处理`);
+		// 首条无候选不调自检（selfcheckCount>=0 恒真）；第 2/3 条各触发一次自检。
+		assert.ok(await waitUntil(() => harness.llm.selfcheckCount >= step - 1), `step${step} mark 应被处理`);
 	}
-	assert.ok(await waitUntil(() => harness.stalls().some((p) => p.level === 1)), "4 条消息（new+3 语义重复）后必须出现 stall level:1");
+	assert.ok(await waitUntil(() => harness.stalls().some((p) => p.level === 1)), "3 条 mark（new+2 语义重复）后必须出现 stall level:1");
 }
 
 test("assertion-⑥ plugin 直挂形状不清零 stall（升级 level:2）；gui 形状负对照清零（重发 level:1）", async () => {
@@ -463,16 +470,16 @@ test("assertion-⑥ plugin 直挂形状不清零 stall（升级 level:2）；gui
 	try {
 		await driveToStall1(pluginHarness);
 		pluginHarness.fire(buildUserMessage({ source: { plugin: "x" }, text: "插件系统注入的续跑消息" }));
-		// 未清零：再 3 条语义重复，计数 4/5/6 续计 → 第 6 条升级 level:2。
-		for (let step = 5; step <= 7; step += 1) {
-			pluginHarness.fire(buildAssistantMessage({
-				turn: 1, step,
-				text: `助手正文第 ${step} 段：${DRAFT_SUMMARIES[step - 1]}`
+		// 未清零：再 2 条语义重复，计数 3/4 续计 → 第 3 条升级 level:2（t2=3）。
+		for (let step = 4; step <= 5; step += 1) {
+			pluginHarness.fire(buildToolCall({
+				turn: 1, step, callId: `mark-${step}`, name: "subtodo_mark",
+				arguments: { label: DRAFT_SUMMARIES[step - 1] }
 			}));
-			assert.ok(await waitUntil(() => pluginHarness.llm.draftCount >= step), `plugin 形状 step${step} 草稿应被处理`);
+			assert.ok(await waitUntil(() => pluginHarness.llm.selfcheckCount >= step - 1), `plugin 形状 step${step} mark 应被处理`);
 		}
 		assert.ok(await waitUntil(() => pluginHarness.stalls().some((p) => p.level === 2)),
-			"plugin user/message 不清零：续计到 6 必须升级 stall level:2");
+			"plugin user/message 不清零：续计到 3 必须升级 stall level:2");
 		assert.deepEqual(pluginHarness.stalls().map((p) => p.level), [1, 2],
 			"plugin 形状 stall 序列必须为 [1,2]（中间无清零重置）");
 	} finally {
@@ -484,20 +491,20 @@ test("assertion-⑥ plugin 直挂形状不清零 stall（升级 level:2）；gui
 	try {
 		await driveToStall1(guiHarness);
 		guiHarness.fire(buildUserMessage({ source: { surface: "gui" }, text: "真人介入：换个方向" }));
-		// 已清零：再 3 条语义重复从 0 计到 3 → 重新发 level:1（而非 level:2）。
-		for (let step = 5; step <= 7; step += 1) {
-			guiHarness.fire(buildAssistantMessage({
-				turn: 1, step,
-				text: `助手正文第 ${step} 段：${DRAFT_SUMMARIES[step - 1]}`
+		// 已清零：再 2 条语义重复从 0 计到 2 → 重新发 level:1（t1=2，而非 level:2）。
+		for (let step = 4; step <= 5; step += 1) {
+			guiHarness.fire(buildToolCall({
+				turn: 1, step, callId: `mark-${step}`, name: "subtodo_mark",
+				arguments: { label: DRAFT_SUMMARIES[step - 1] }
 			}));
-			assert.ok(await waitUntil(() => guiHarness.llm.draftCount >= step), `gui 形状 step${step} 草稿应被处理`);
+			assert.ok(await waitUntil(() => guiHarness.llm.selfcheckCount >= step - 1), `gui 形状 step${step} mark 应被处理`);
 		}
 		assert.ok(await waitUntil(() => guiHarness.stalls().filter((p) => p.level === 1).length >= 2),
-			"gui user/message 清零后：再 3 条重复必须重新发 level:1");
+			"gui user/message 清零后：再 2 条重复必须重新发 level:1");
 		const guiStalls = guiHarness.stalls();
 		assert.ok(!guiStalls.some((p) => p.level === 2), "gui 形状清零后不得出现 level:2");
 		assert.deepEqual(guiStalls.map((p) => p.level), [1, 1], "gui 形状 stall 序列必须为 [1,1]（清零后重新计满）");
-		assert.equal(guiStalls[guiStalls.length - 1].stallCount, 3, "第二次 level:1 的 stallCount 重新计为 3");
+		assert.equal(guiStalls[guiStalls.length - 1].stallCount, 2, "第二次 level:1 的 stallCount 重新计为 2");
 	} finally {
 		await guiHarness.cleanup();
 	}

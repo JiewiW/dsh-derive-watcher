@@ -18,7 +18,8 @@ function harness(overrides = {}) {
 		// 本文件只测 L2 denyToolCategory 通道；enableStall2SoftCut 默认已改为 true，
 		// 不显式关掉会额外走 cot-anchor 软切分支（未注入服务 → 多一条 execution-unavailable），
 		// 污染「正常受理不降级」类断言。软切通道由 stall-softcut.test.js 专测。
-		getSettings: () => ({ ...DEFAULT_SETTINGS, enableStall2SoftCut: false, ...(overrides.settings ?? {}) }),
+		// v0.5.0 默认阈值已重标定 2/3/5；本文件按旧口径钉定 3/6/10，保持既有计数/ttl 断言不变。
+		getSettings: () => ({ ...DEFAULT_SETTINGS, stall1Steps: 3, stall2Steps: 6, stall3Steps: 10, enableStall2SoftCut: false, ...(overrides.settings ?? {}) }),
 		getL2: overrides.getL2 ?? null,
 		writeHandoff: overrides.writeHandoff ?? null
 	});
@@ -312,7 +313,7 @@ test("intervention：deny 受理 → semantic-watcher/intervention 经 session.a
 	const controller = createStallController({
 		emit: (name, payload) => sink.emit(session, name, payload),
 		log: () => {},
-		getSettings: () => ({ ...DEFAULT_SETTINGS, enableStall2Deny: true, enableStall2SoftCut: false }),
+		getSettings: () => ({ ...DEFAULT_SETTINGS, stall1Steps: 3, stall2Steps: 6, stall3Steps: 10, enableStall2Deny: true, enableStall2SoftCut: false }),
 		getL2: () => ({ denyToolCategory: async () => ({ accepted: true, expiresAtStep: 99 }) })
 	});
 	controller.onEntries("s1", [semDup(1), semDup(2), semDup(3)]);
@@ -423,7 +424,7 @@ test("intervention：emit 自身抛错 → fail-soft 只记一行 log，不影�
 			events.push({ n, p });
 		},
 		log: (line) => lines.push(line),
-		getSettings: () => ({ ...DEFAULT_SETTINGS, enableStall2Deny: true, enableStall2SoftCut: false }),
+		getSettings: () => ({ ...DEFAULT_SETTINGS, stall1Steps: 3, stall2Steps: 6, stall3Steps: 10, enableStall2Deny: true, enableStall2SoftCut: false }),
 		getL2: () => ({ denyToolCategory: async () => ({ accepted: true, expiresAtStep: 50 }) })
 	});
 	controller.onEntries("s1", [semDup(1), semDup(2), semDup(3)]);

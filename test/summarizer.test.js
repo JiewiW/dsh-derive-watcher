@@ -1,5 +1,9 @@
 /**
- * P1 summarizer 单测（mock LLM）：落账/去重/畸形 JSON 重试/degrade gap/队列上限/并发闸/水位（§5.1/§7.3）。
+ * P1 summarizer 单测（mock LLM，v0.5.0 mark 驱动）：
+ * 唯一语义源是 subtodo_mark 预草稿（drafts 数组）——草稿 LLM 通道已切除，
+ * 保留的 LLM 通路只有 mark 级新颖性自检（schema-selfcheck）。
+ * 覆盖：预草稿落账/合法空/非法条目过滤/入队拒绝与去重/词法与语义判重/
+ * 自检畸形重试与 fail-open/队列上限/降级节流/熔断/并发闸/水位/双通道隔离（§5.1/§7.3）。
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -8,14 +12,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	createSummarizer, QUEUE_CAP, DEFAULT_TIMEOUT_MS,
-	parseJsonObject, extractDraftEntries, draftParse, buildDraftPrompt, makeLlmCall
+	parseJsonObject, normalizeDrafts, makeLlmCall
 } from "../lib/summarizer.js";
 import { createJourneyStore } from "../lib/journey-store.js";
 import { EVT } from "../lib/events.js";
 import { DEFAULT_SETTINGS } from "../lib/settings.js";
 
-const draftJson = (summary, extra = {}) =>
-	JSON.stringify({ entries: [{ kind: "finding", summary, detail: "", artifacts: [], supersedes: [], confidence: 0.8, ...extra }] });
+/** mark 预草稿条目（index.js 从 label/next 构造的同形）。 */
+const markDraft = (summary, kind = "decision") =>
+	({ kind, summary, detail: "", artifacts: [], supersedes: [], confidence: null });
+/** text 通道 mark 任务。 */
+const markJob = (messageId, step, summary, extra = {}) =>
+	({ sourceKind: "text", messageId, turn: 1, step, drafts: [markDraft(summary)], ...extra });
 
 function harness(callLlm, settingsOverrides = {}, now = Date.now) {
 	const root = mkdtempSync(join(tmpdir(), "dsw-sum-"));
@@ -41,81 +49,64 @@ const settle = async (n = 3) => { for (let i = 0; i < n; i++) await new Promise(
 const awaitDrain = async (h, processed, tries = 200) => {
 	for (let i = 0; i < tries && h.summarizer.stats().processed < processed; i++) await settle(1);
 };
+/** 造一条本通道种子 entry（让 candidates 非空，从而触发 selfcheck）。 */
+const seed = (h, sid, summary, channel = "text", kind = "finding") =>
+	h.store.appendEntry(sid, { turn: 0, step: 0, kind, summary, novelty: "new" }, channel);
 
 test("常量：QUEUE_CAP=8、DEFAULT_TIMEOUT_MS=30000", () => {
 	assert.equal(QUEUE_CAP, 8);
 	assert.equal(DEFAULT_TIMEOUT_MS, 30000);
 });
 
-test("parseJsonObject / extractDraftEntries：围栏、噪声、非法条目丢弃", () => {
+test("parseJsonObject：围栏、噪声、括号一次修复", () => {
 	assert.deepEqual(parseJsonObject('```json\n{"entries":[]}\n```'), { entries: [] });
 	assert.equal(parseJsonObject("垃圾文本"), null);
-	const drafts = extractDraftEntries('前置 {"entries":[{"kind":"finding","summary":" 有效 "},{"kind":"bogus","summary":"x"},{"kind":"fact","summary":""},{"kind":"fact"}]} 后置');
-	assert.equal(drafts.length, 1);
-	assert.equal(drafts[0].summary, "有效");
-	assert.equal(buildDraftPrompt({ turn: 2, step: 3, text: "正文" }).includes("正文"), true);
+	// 缺右大括号 → 括号配对修复一次成功
+	assert.deepEqual(
+		parseJsonObject('{"entries":[{"kind":"finding","summary":"括号修复"}]'),
+		{ entries: [{ kind: "finding", summary: "括号修复" }] }
+	);
 });
 
-test("draftParse：三态区分（合法空 / 有条目 / 解析失败）", () => {
-	// ok=true, drafts=[]
-	assert.deepEqual(draftParse('{"entries":[]}'), { ok: true, drafts: [] });
-	// ok=true, drafts 非空
-	const withOne = draftParse(draftJson("结论"));
-	assert.equal(withOne.ok, true);
-	assert.equal(withOne.drafts.length, 1);
-	// ok=false（畸形）
-	assert.deepEqual(draftParse("不是 JSON"), { ok: false, drafts: [] });
-	// 缺 entries 键视为畸形
-	assert.deepEqual(draftParse('{"foo":1}'), { ok: false, drafts: [] });
-});
-
-test("P0-3 合法空 entries：推进水位、不记 gap、不重试、无账本行", async () => {
-	let callCount = 0;
-	const h = harness(async () => { callCount += 1; return '{"entries":[]}'; });
-	try {
-		h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m1", turn: 1, step: 1, text: "有内容但模型认为无可记" });
-		await awaitDrain(h, 0);
-		await settle();
-		// 不重试：仅 1 次草稿调用
-		assert.equal(callCount, 1);
-		// 不记 gap：账本最后一行不是 gap，无 degrade 事件
-		assert.equal(h.summarizer.stats().degraded, 0);
-		assert.equal(h.gaps.length, 0);
-		assert.ok(!h.events.some((e) => e.n === EVT.SUMMARIZER_DEGRADED));
-		// 无结论账本行
-		assert.equal(h.store.readEntries("s1").length, 0);
-		// 关键：合法空也推进总结水位（不卡同 step 补扫）
-		const wm = h.store.loadWatermark("s1");
-		assert.equal(wm.lastMessageId, "m1");
-		assert.equal(wm.lastStepSeq, 1);
-		assert.equal(h.summarized.length, 0, "合法空不应触发 onSummarized 落账回调");
-	} finally { h.cleanup(); }
-});
-
-test("P2-22 畸形括号一次修复：不重试直接成功", async () => {
-	let callCount = 0;
-	const h = harness(async () => {
-		callCount += 1;
-		// 缺右大括号的畸形 JSON
-		return '{"entries":[{"kind":"finding","summary":"括号修复后的结论"}]';
+test("normalizeDrafts：非法条目丢弃 + detail/artifacts/supersedes/confidence 归一", () => {
+	const out = normalizeDrafts([
+		{ kind: "decision", summary: " 有效结论 ", detail: 42, artifacts: ["a", 1], supersedes: ["j_0001", 2], confidence: 1.5 },
+		{ kind: "finding", summary: "另一条", confidence: 0.5 },
+		{ kind: "bogus", summary: "x" },          // 非法 kind
+		{ kind: "finding", summary: "   " },      // 空 summary
+		null,                                      // 非对象
+		"字符串"                                   // 非对象
+	], "text");
+	assert.equal(out.length, 2);
+	assert.deepEqual(out[0], {
+		kind: "decision", summary: "有效结论", detail: "",
+		artifacts: ["a"], supersedes: ["j_0001"], confidence: null // 1.5 越界 → null
 	});
-	try {
-		h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m1", turn: 1, step: 1, text: "内容" });
-		await awaitDrain(h, 1);
-		assert.equal(h.summarizer.stats().processed, 1);
-		assert.equal(h.store.readEntries("s1").length, 1);
-		assert.equal(h.store.readEntries("s1")[0].summary, "括号修复后的结论");
-	} finally { h.cleanup(); }
+	assert.equal(out[1].confidence, 0.5, "合法 confidence 保留");
+	assert.equal(out[1].detail, "");
+	// reasoning 通道只认 REASONING_KINDS
+	const r = normalizeDrafts([
+		{ kind: "r-decision", summary: "推理决定" },
+		{ kind: "decision", summary: "正式决定" } // text kind 在 reasoning 通道被丢弃
+	], "reasoning");
+	assert.equal(r.length, 1);
+	assert.equal(r[0].kind, "r-decision");
+	// 非数组 → 空
+	assert.deepEqual(normalizeDrafts("x"), []);
+	assert.deepEqual(normalizeDrafts(null), []);
 });
 
-test("正常总结：落账 new + 水位推进 + onSummarized", async () => {
-	const h = harness(async () => draftJson("全新结论文本"));
+test("预草稿直接落账：无候选不调 LLM，new + 水位 + onSummarized", async () => {
+	let callCount = 0;
+	const h = harness(async () => { callCount += 1; return '{"novelty":"new","duplicate_of":null}'; });
 	try {
-		const q = h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m1", turn: 1, step: 1, text: "助手消息内容" });
+		const q = h.summarizer.enqueue("s1", markJob("m1", 1, "mark 预草稿直接落账的独特结论"));
 		assert.equal(q.queued, true);
-		await awaitDrain(h, 1);
+		await h.summarizer.flush();
+		assert.equal(callCount, 0, "无候选窗口时不应调用任何 LLM（草稿通道已切除）");
 		const entries = h.store.readEntries("s1");
 		assert.equal(entries.length, 1);
+		assert.equal(entries[0].kind, "decision");
 		assert.equal(entries[0].novelty, "new");
 		assert.equal(entries[0].sourceMessageId, "m1");
 		assert.equal(h.store.loadWatermark("s1").lastMessageId, "m1");
@@ -126,44 +117,100 @@ test("正常总结：落账 new + 水位推进 + onSummarized", async () => {
 	} finally { h.cleanup(); }
 });
 
-test("入队去重与空文本拒绝", async () => {
-	const h = harness(async () => draftJson("x"));
+test("合法空 drafts：推进水位、不记 gap、不降级、无回调、不调 LLM", async () => {
+	let callCount = 0;
+	const h = harness(async () => { callCount += 1; return '{"novelty":"new"}'; });
 	try {
-		assert.equal(h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m1", turn: 1, step: 1, text: "内容" }).queued, true);
-		const dup = h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m1", turn: 1, step: 2, text: "内容" });
+		h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m1", turn: 1, step: 1, drafts: [] });
+		await h.summarizer.flush();
+		assert.equal(callCount, 0);
+		assert.equal(h.summarizer.stats().degraded, 0);
+		assert.equal(h.gaps.length, 0);
+		assert.ok(!h.events.some((e) => e.n === EVT.SUMMARIZER_DEGRADED));
+		assert.equal(h.store.readEntries("s1").length, 0);
+		const wm = h.store.loadWatermark("s1");
+		assert.equal(wm.lastMessageId, "m1");
+		assert.equal(wm.lastStepSeq, 1);
+		assert.equal(h.summarized.length, 0, "合法空不触发 onSummarized");
+	} finally { h.cleanup(); }
+});
+
+test("非法 drafts 全被过滤 → 等价合法空：推水位、无 entry、无 gap", async () => {
+	const h = harness(async () => '{"novelty":"new"}');
+	try {
+		h.summarizer.enqueue("s1", {
+			sourceKind: "text", messageId: "m1", turn: 1, step: 1,
+			drafts: [{ kind: "bogus", summary: "x" }, { kind: "decision", summary: "  " }, null, { kind: "decision" }]
+		});
+		await h.summarizer.flush();
+		assert.equal(h.store.readEntries("s1").length, 0);
+		assert.equal(h.store.loadWatermark("s1").lastStepSeq, 1);
+		assert.equal(h.summarizer.stats().degraded, 0);
+		assert.equal(h.summarized.length, 0);
+	} finally { h.cleanup(); }
+});
+
+test("入队拒绝：sourceKind 缺失/非法、drafts 缺失/非数组；messageId 去重", () => {
+	const h = harness(async () => '{"novelty":"new"}');
+	try {
+		const missing = h.summarizer.enqueue("s1", { messageId: "m1", turn: 1, step: 1, drafts: [markDraft("x")] });
+		assert.equal(missing.queued, false);
+		assert.ok(missing.reason.includes("sourceKind"));
+		assert.equal(h.summarizer.enqueue("s1", { sourceKind: "bogus", messageId: "m2", drafts: [markDraft("x")] }).queued, false);
+		// 草稿通道已切除：只带 text 字段、无 drafts → 拒入
+		const noDrafts = h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m3", turn: 1, step: 1, text: "助手原文" });
+		assert.equal(noDrafts.queued, false);
+		assert.ok(noDrafts.reason.includes("drafts"));
+		assert.equal(h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m4", drafts: "不是数组" }).queued, false);
+		assert.equal(h.summarizer.enqueue("s1", { sourceKind: "reasoning", messageId: "rm1", drafts: "不是数组" }).queued, false);
+		// messageId 去重
+		assert.equal(h.summarizer.enqueue("s1", markJob("m5", 1, "去重结论")).queued, true);
+		const dup = h.summarizer.enqueue("s1", markJob("m5", 2, "去重结论"));
 		assert.equal(dup.queued, false);
 		assert.ok(dup.reason.includes("去重"));
-		assert.equal(h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m2", text: "   " }).queued, false);
 		assert.equal(h.summarizer.stats().enqueued, 1);
 	} finally { h.cleanup(); }
 });
 
-test("词法重复：同文判 duplicate（semantic_duplicate=false, duplicate_of 指向首条）", async () => {
-	let call = 0;
-	const h = harness(async () => (++call === 1 ? draftJson("数据库连接池耗尽导致请求堆积") : draftJson("数据库连接池耗尽导致请求堆积")));
+test("P2-21①：messageId 缺失的入队其 evict 键与 add 键同构（无 null 残留 seen）", async () => {
+	let release;
+	const gate = new Promise((r) => { release = r; });
+	const h = harness(async () => { await gate; return '{"novelty":"new","duplicate_of":null}'; });
 	try {
-		h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m1", turn: 1, step: 1, text: "a" });
-		h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m2", turn: 1, step: 2, text: "b" });
+		seed(h, "s1", "同构场景种子结论供自检候选");
+		// step=1 立即进 in-flight（pump 同步启动），队列可容 8：第 10 条挤掉队首（step=2）。
+		// 全部无 messageId → 键退化为 turn/step；evict 键与 add 键同构，被挤掉者可重新入队。
+		for (let i = 1; i <= 10; i++) h.summarizer.enqueue("s1", { sourceKind: "text", turn: 1, step: i, drafts: [markDraft(`同构场景第${i}号结论`)] });
+		assert.equal(h.summarizer.stats().dropped, 1, "第 10 条入队挤掉队首的 turn/step=1/2");
+		const again = h.summarizer.enqueue("s1", { sourceKind: "text", turn: 1, step: 2, drafts: [markDraft("重新投递被挤掉的消息")] });
+		assert.equal(again.queued, true, "被挤掉的 turn/step 键可重新入队（seen 已随 evict 清干净）");
+	} finally { release?.(); await h.summarizer.flush(); h.cleanup(); }
+});
+
+test("词法重复：同文判 duplicate（semantic_duplicate=false, duplicate_of 指向首条），不调 LLM", async () => {
+	let call = 0;
+	const h = harness(async () => { call += 1; return '{"novelty":"new"}'; });
+	try {
+		h.summarizer.enqueue("s1", markJob("m1", 1, "数据库连接池耗尽导致请求堆积"));
+		h.summarizer.enqueue("s1", markJob("m2", 2, "数据库连接池耗尽导致请求堆积"));
 		await awaitDrain(h, 2);
 		const entries = h.store.readEntries("s1");
 		assert.equal(entries[1].novelty, "duplicate");
 		assert.equal(entries[1].semantic_duplicate, false);
 		assert.equal(entries[1].duplicate_of, entries[0].id);
+		assert.equal(call, 0, "首条无候选、次条词法命中短路，均不调 LLM");
 	} finally { h.cleanup(); }
 });
 
 test("语义重复（schema-selfcheck）：词法未命中 + selfcheck 命中 → duplicate(semantic_duplicate=true)", async () => {
-	let call = 0;
 	const h = harness(async ({ purpose }) => {
-		if (String(purpose).includes("selfcheck")) return '{"novelty":"duplicate","duplicate_of":"j_0001"}';
-		// 两条 draft 需零 3-gram 重叠，否则词法层先命中、selfcheck 永不触发
-		return ++call === 1
-			? draftJson("前端路由守卫死循环导致页面白屏")
-			: draftJson("改写后的同义结论：首屏渲染管线异常");
+		assert.ok(String(purpose).includes("selfcheck"), "只应走自检通路");
+		return '{"novelty":"duplicate","duplicate_of":"j_0001"}';
 	});
 	try {
-		h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m1", turn: 1, step: 1, text: "a" });
-		h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m2", turn: 1, step: 2, text: "b" });
+		// 两条 draft 零 3-gram 重叠，否则词法层先命中、selfcheck 永不触发
+		h.summarizer.enqueue("s1", markJob("m1", 1, "前端路由守卫死循环导致页面白屏"));
+		h.summarizer.enqueue("s1", markJob("m2", 2, "改写后的同义结论：首屏渲染管线异常"));
 		await awaitDrain(h, 2);
 		const entries = h.store.readEntries("s1");
 		assert.equal(entries[1].novelty, "duplicate");
@@ -172,17 +219,15 @@ test("语义重复（schema-selfcheck）：词法未命中 + selfcheck 命中 �
 	} finally { h.cleanup(); }
 });
 
-
-test("改进③：semantic-only 模式跳过词法层——同文也走 selfcheck 且可判语义重复", async () => {
+test("semantic-only 模式跳过词法层——同文也走 selfcheck 且可判语义重复", async () => {
 	let selfcheckCalls = 0;
 	const h = harness(async ({ purpose }) => {
 		if (String(purpose).includes("selfcheck")) { selfcheckCalls += 1; return '{"novelty":"duplicate","duplicate_of":"j_0001"}'; }
-		// 两条完全相同的 draft 文本：schema-selfcheck 下会词法短路，semantic-only 下必须走 selfcheck
-		return draftJson("数据库连接池耗尽导致请求堆积");
+		return '{"novelty":"new"}';
 	}, { noveltyMode: "semantic-only" });
 	try {
-		h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m1", turn: 1, step: 1, text: "a" });
-		h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m2", turn: 1, step: 2, text: "b" });
+		h.summarizer.enqueue("s1", markJob("m1", 1, "数据库连接池耗尽导致请求堆积"));
+		h.summarizer.enqueue("s1", markJob("m2", 2, "数据库连接池耗尽导致请求堆积"));
 		await awaitDrain(h, 2);
 		const entries = h.store.readEntries("s1");
 		assert.equal(entries[1].novelty, "duplicate");
@@ -192,14 +237,14 @@ test("改进③：semantic-only 模式跳过词法层——同文也走 selfchec
 	} finally { h.cleanup(); }
 });
 
-test("改进③：semantic-only 模式 selfcheck 判 new → 词法相同文本也落 new", async () => {
+test("semantic-only 模式 selfcheck 判 new → 词法相同文本也落 new", async () => {
 	const h = harness(async ({ purpose }) => {
 		if (String(purpose).includes("selfcheck")) return '{"novelty":"new","duplicate_of":null}';
-		return draftJson("数据库连接池耗尽导致请求堆积");
+		return '{"novelty":"new"}';
 	}, { noveltyMode: "semantic-only" });
 	try {
-		h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m1", turn: 1, step: 1, text: "a" });
-		h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m2", turn: 1, step: 2, text: "b" });
+		h.summarizer.enqueue("s1", markJob("m1", 1, "数据库连接池耗尽导致请求堆积"));
+		h.summarizer.enqueue("s1", markJob("m2", 2, "数据库连接池耗尽导致请求堆积"));
 		await awaitDrain(h, 2);
 		const entries = h.store.readEntries("s1");
 		assert.equal(entries[1].novelty, "new", "词法层被跳过，以语义判定为准");
@@ -207,54 +252,61 @@ test("改进③：semantic-only 模式 selfcheck 判 new → 词法相同文本�
 	} finally { h.cleanup(); }
 });
 
-test("改进②：lexicalThreshold 设置生效——低阈值让近似文本词法判重", async () => {
-	const h = harness(async () => draftJson("读取配置文件失败因为路径不存在"), { lexicalThreshold: 0.2 });
+test("lexicalThreshold 设置生效——低阈值参数传入不抛错、同文判重", async () => {
+	const h = harness(async () => '{"novelty":"new"}', { lexicalThreshold: 0.2 });
 	try {
-		h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m1", turn: 1, step: 1, text: "a" });
-		h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m2", turn: 1, step: 2, text: "b" });
+		h.summarizer.enqueue("s1", markJob("m1", 1, "读取配置文件失败因为路径不存在"));
+		h.summarizer.enqueue("s1", markJob("m2", 2, "读取配置文件失败因为路径不存在"));
 		await awaitDrain(h, 2);
 		const entries = h.store.readEntries("s1");
-		// 两条 draft 相同：任何阈值下都是词法重复；此用例验证阈值参数被传入不抛错、行为正确
 		assert.equal(entries[1].novelty, "duplicate");
 		assert.equal(entries[1].semantic_duplicate, false);
 	} finally { h.cleanup(); }
 });
 
-test("畸形 JSON 重试 1 次后成功：stats.retried=1", async () => {
+test("自检畸形重试 1 次后成功：stats.retried=1", async () => {
 	let call = 0;
-	const h = harness(async () => (++call === 1 ? "完全不是 JSON" : draftJson("重试后成功的新结论")));
+	const h = harness(async () => (++call === 1 ? "完全不是 JSON" : '{"novelty":"new","duplicate_of":null}'));
 	try {
-		h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m1", turn: 1, step: 1, text: "a" });
+		seed(h, "s1", "重试场景种子结论");
+		h.summarizer.enqueue("s1", markJob("m1", 1, "重试后成功的新结论"));
 		await awaitDrain(h, 1);
 		assert.equal(h.summarizer.stats().retried, 1);
 		assert.equal(h.summarizer.stats().processed, 1);
-		assert.equal(h.store.readEntries("s1").length, 1);
+		const entries = h.store.readEntries("s1");
+		assert.equal(entries.length, 2);
+		assert.equal(entries[1].novelty, "new");
 	} finally { h.cleanup(); }
 });
 
-test("两次畸形 → degrade：gap 落盘 + SUMMARIZER_DEGRADED + onGap + 不推水位", async () => {
+test("自检两次畸形 → fail-open 按 new 落账：selfcheckSkipped=1、推水位、不记 gap", async () => {
 	const h = harness(async () => "仍然不是 JSON");
 	try {
-		h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m1", turn: 1, step: 1, text: "a" });
-		await awaitDrain(h, 0);
-		await settle();
-		assert.equal(h.summarizer.stats().degraded, 1);
-		assert.equal(h.summarizer.stats().processed, 0);
-		assert.equal(h.store.loadWatermark("s1"), null);
-		const lines = h.store.readAllLines("s1");
-		assert.equal(lines[lines.length - 1].type, "gap");
-		assert.ok(h.events.some((e) => e.n === EVT.SUMMARIZER_DEGRADED));
-		assert.equal(h.gaps.length, 1);
+		seed(h, "s1", "fail-open 场景种子结论");
+		h.summarizer.enqueue("s1", markJob("m1", 1, "自检不可用仍落账的新结论"));
+		await h.summarizer.flush();
+		assert.equal(h.summarizer.stats().selfcheckSkipped, 1);
+		assert.equal(h.summarizer.stats().retried, 1);
+		assert.equal(h.summarizer.stats().degraded, 0, "fail-open 不降级");
+		assert.equal(h.summarizer.stats().processed, 1);
+		const entries = h.store.readEntries("s1");
+		assert.equal(entries.length, 2);
+		assert.equal(entries[1].novelty, "new", "自检不可用按 new 处理");
+		assert.equal(h.store.loadWatermark("s1").lastMessageId, "m1");
+		assert.equal(h.store.loadWatermark("s1").lastStepSeq, 1);
+		assert.equal(h.gaps.length, 0);
+		assert.ok(!h.store.readAllLines("s1").some((l) => l.type === "gap"), "fail-open 不记 gap");
+		assert.ok(!h.events.some((e) => e.n === EVT.SUMMARIZER_DEGRADED));
 	} finally { h.cleanup(); }
 });
 
-test("队列上限 8：溢出丢最旧 + gap + 事件；其余照常处理", async () => {
+test("队列上限 8：溢出丢最旧 + gap(overflow) + 事件；其余照常处理", async () => {
 	let release;
 	const gate = new Promise((r) => { release = r; });
-	let seq = 0;
-	const h = harness(async () => { await gate; return draftJson(`溢出测试唯一结论${++seq}`); });
+	const h = harness(async () => { await gate; return '{"novelty":"new","duplicate_of":null}'; });
 	try {
-		for (let i = 1; i <= 10; i++) h.summarizer.enqueue("s1", { sourceKind: "text", messageId: `m${i}`, turn: 1, step: i, text: `消息${i}` });
+		seed(h, "s1", "溢出场景种子结论");
+		for (let i = 1; i <= 10; i++) h.summarizer.enqueue("s1", markJob(`m${i}`, i, `溢出场景第${i}号独立结论`));
 		assert.equal(h.summarizer.stats().dropped, 1, "第 10 条入队时应挤掉最旧的 m2");
 		assert.equal(h.summarizer.stats().queued, 8);
 		assert.ok(h.events.some((e) => e.n === EVT.SUMMARIZER_DEGRADED && String(e.p.suppressReason).includes("队列溢出")));
@@ -264,82 +316,96 @@ test("队列上限 8：溢出丢最旧 + gap + 事件；其余照常处理", asy
 		release();
 		await awaitDrain(h, 9);
 		assert.equal(h.summarizer.stats().processed, 9);
-		assert.equal(h.store.readEntries("s1").length, 9);
+		assert.equal(h.store.readEntries("s1").length, 10, "种子 1 + 处理 9");
 		assert.equal(h.store.loadWatermark("s1").lastMessageId, "m10");
 		assert.equal(h.store.loadWatermark("s1").lastStepSeq, 10);
-	} finally { release?.(); h.cleanup(); }
+	} finally { release?.(); await h.summarizer.flush(); h.cleanup(); }
 });
 
 test("降级事件节流：同会话同通道同 grade 60s 内只发首条，下一条事件携带被抑制数", async () => {
 	let clock = 1_000_000;
-	const h = harness(async () => "不是 JSON", {}, () => clock);
+	let release;
+	const gate = new Promise((r) => { release = r; });
+	const h = harness(async () => { await gate; return '{"novelty":"new"}'; }, {}, () => clock);
 	try {
-		for (let i = 1; i <= 3; i++) {
-			h.summarizer.enqueue("s1", { sourceKind: "text", messageId: `m${i}`, turn: 1, step: i, text: `消息${i}` });
-			await settle(6);
-		}
-		assert.equal(h.summarizer.stats().degraded, 3, "三次都真实降级");
-		assert.equal(h.gaps.length, 3, "gap 逐条落盘，计数不失真");
+		seed(h, "s1", "节流场景种子结论");
+		// 12 条入队：m1 in-flight，队列容 8，m10/m11/m12 各挤掉一条 → 3 次溢出降级
+		for (let i = 1; i <= 12; i++) h.summarizer.enqueue("s1", markJob(`m${i}`, i, `节流场景第${i}号独立结论`));
+		assert.equal(h.summarizer.stats().dropped, 3);
+		assert.equal(h.store.readAllLines("s1").filter((l) => l.type === "gap").length, 3, "gap 逐条落盘，计数不失真");
 		const first = h.events.filter((e) => e.n === EVT.SUMMARIZER_DEGRADED);
 		assert.equal(first.length, 1, "60s 窗口内只发首条事件");
 		assert.equal(first[0].p.suppressedCount, undefined, "首条不带抑制数");
 		clock += 60_001;
-		h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m4", turn: 1, step: 4, text: "消息4" });
-		await settle(6);
+		h.summarizer.enqueue("s1", markJob("m13", 13, "节流场景第13号独立结论"));
 		const after = h.events.filter((e) => e.n === EVT.SUMMARIZER_DEGRADED);
 		assert.equal(after.length, 2, "窗口过后放行一条");
 		assert.equal(after[1].p.suppressedCount, 2, "被抑制的 2 条随下一条事件带出");
+	} finally { release?.(); await h.summarizer.flush(); h.cleanup(); }
+});
+
+test("P2-22 熔断：连续 3 次降级后冷却期内短路（不再打 LLM），冷却后放行试探", async () => {
+	let callLlmCount = 0;
+	let clock = 0;
+	const h = harness(async () => { callLlmCount += 1; throw new Error("llm down"); }, {}, () => clock);
+	try {
+		seed(h, "s1", "熔断场景初始种子记录");
+		const labels = ["甲", "乙", "丙"];
+		for (let i = 0; i < 3; i++) {
+			h.summarizer.enqueue("s1", markJob(`m${i + 1}`, i + 1, `熔断场景独立结论${labels[i]}`));
+			await settle(4);
+		}
+		assert.equal(callLlmCount, 3, "前三次仍打 LLM（熔断前）");
+		assert.equal(h.summarizer.stats().degraded, 3);
+		// 冷却期内短路：不再打 LLM，直接 degrade
+		h.summarizer.enqueue("s1", markJob("m4", 4, "熔断场景独立结论丁"));
+		await settle(4);
+		assert.equal(callLlmCount, 3, "熔断冷却期内不应再打 LLM");
+		// 推进时钟越过冷却期 → 放行一次试探
+		clock += 60_001;
+		h.summarizer.enqueue("s1", markJob("m5", 5, "熔断场景独立结论戊"));
+		await settle(4);
+		assert.equal(callLlmCount, 4, "冷却期后应放行一次试探（重新打 LLM）");
 	} finally { h.cleanup(); }
 });
 
-test("P2-21①：messageId 缺失的入队其 evict 键与 add 键同构（无 null 残留 seen）", async () => {
-	let release;
-	const gate = new Promise((r) => { release = r; });
-	let seq = 0;
-	const h = harness(async () => { await gate; return draftJson(`同构唯一结论${++seq}`); });
-	try {
-		// step=1 立即进 in-flight（pump 同步启动），队列可容 8：第 10 条挤掉队首（step=2）。
-		// 全部无 messageId → 键退化为 turn/step。修复前 evict 键是 `${sid}/null`（残留 `${sid}/1/2`）；修复后同构可重新入队。
-		for (let i = 1; i <= 10; i++) h.summarizer.enqueue("s1", { sourceKind: "text", turn: 1, step: i, text: `消息${i}` });
-		assert.equal(h.summarizer.stats().dropped, 1, "第 10 条入队挤掉队首的 turn/step=1/2");
-		const again = h.summarizer.enqueue("s1", { sourceKind: "text", turn: 1, step: 2, text: "重新投递被挤掉的消息" });
-		assert.equal(again.queued, true, "被挤掉的 turn/step 键可重新入队（seen 已随 evict 清干净）");
-	} finally { release?.(); h.cleanup(); }
-});
-
 test("并发闸默认 1：两个任务串行", async () => {
-	let inFlight = 0, maxInFlight = 0, seq = 0;
+	let inFlight = 0, maxInFlight = 0;
 	const h = harness(async () => {
 		inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
 		await settle(2);
 		inFlight--;
-		return draftJson(`串行唯一结论${++seq}`);
+		return '{"novelty":"new","duplicate_of":null}';
 	});
 	try {
-		h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m1", turn: 1, step: 1, text: "a" });
-		h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m2", turn: 1, step: 2, text: "b" });
+		seed(h, "s1", "并发串行种子结论");
+		h.summarizer.enqueue("s1", markJob("m1", 1, "并发串行结论甲"));
+		h.summarizer.enqueue("s1", markJob("m2", 2, "并发串行结论乙"));
 		await awaitDrain(h, 2);
 		assert.equal(maxInFlight, 1);
-		assert.equal(h.store.readEntries("s1").length, 2);
+		assert.equal(h.store.readEntries("s1").length, 3);
 	} finally { h.cleanup(); }
 });
 
 test("并发闸 maxConcurrency=2：两个任务并行", async () => {
-	let inFlight = 0, maxInFlight = 0, seq = 0;
+	let inFlight = 0, maxInFlight = 0;
 	const h = harness(async () => {
 		inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
 		await settle(2);
 		inFlight--;
-		return draftJson(`并行唯一结论${++seq}`);
+		return '{"novelty":"new","duplicate_of":null}';
 	});
 	h.setSettings({ maxConcurrency: 2 });
 	try {
-		h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m1", turn: 1, step: 1, text: "a" });
-		h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "m2", turn: 1, step: 2, text: "b" });
+		seed(h, "s1", "并发并行种子结论");
+		h.summarizer.enqueue("s1", markJob("m1", 1, "并发并行结论甲"));
+		h.summarizer.enqueue("s1", markJob("m2", 2, "并发并行结论乙"));
 		await awaitDrain(h, 2);
 		assert.equal(maxInFlight, 2);
 	} finally { h.cleanup(); }
 });
+
+// ───────────────────────── makeLlmCall（保留的 LLM 通路，逐字回归）─────────────────────────
 
 test("makeLlmCall：llm 缺失/异常 → null（fail-open）", async () => {
 	const c1 = makeLlmCall({ llm: null, provider: "", model: "", source: { kind: "plugin:dsh-derive-watcher", plugin: "dsh-derive-watcher" } });
@@ -438,62 +504,15 @@ test("P2-22 makeLlmCall：jsonMode 在 supportsJsonMode=true 时透传 responseF
 	assert.deepEqual(captured.responseFormat, { type: "json_object" });
 });
 
-test("P2-22 熔断：连续 3 次降级后冷却期内短路（不再打 LLM）", async () => {
-	let callLlmCount = 0;
-	let clock = 0;
-	const root = mkdtempSync(join(tmpdir(), "dsw-circ-"));
-	let sm;
+// ───────────────────────── text/reasoning 双路隔离 ─────────────────────────
+
+test("双路：reasoning job 落 reasoning 通道（kind∈REASONING_KINDS），text 账本零污染", async () => {
+	let callCount = 0;
+	const h = harness(async () => { callCount += 1; return '{"novelty":"new"}'; });
 	try {
-		const events = [];
-		const store = createJourneyStore({ root, emit: (n, p) => events.push({ n, p }), log: () => {} });
-		sm = createSummarizer({
-			store, emit: (n, p) => events.push({ n, p }), log: () => {},
-			getSettings: () => ({ ...DEFAULT_SETTINGS }), callLlm: async () => { callLlmCount += 1; return "仍然不是 JSON"; },
-			now: () => clock
-		});
-		sm.enqueue("s1", { sourceKind: "text", messageId: "m1", turn: 1, step: 1, text: "a" });
-		await settle(3);
-		sm.enqueue("s1", { sourceKind: "text", messageId: "m2", turn: 1, step: 2, text: "b" });
-		await settle(3);
-		sm.enqueue("s1", { sourceKind: "text", messageId: "m3", turn: 1, step: 3, text: "c" });
-		await settle(3);
-		assert.ok(callLlmCount >= 3, "前三次仍打 LLM（熔断前）");
-		const before = callLlmCount;
-		// 冷却期内短路：不再打 LLM，直接 degrade
-		sm.enqueue("s1", { sourceKind: "text", messageId: "m4", turn: 1, step: 4, text: "d" });
-		await settle(3);
-		assert.equal(callLlmCount, before, "熔断冷却期内不应再打 LLM");
-		// 推进时钟越过冷却期 → 放行一次试探（试探失败仍会 draft+retry 各打一次 LLM）
-		clock += 60_001;
-		const beforeTrial = callLlmCount;
-		sm.enqueue("s1", { sourceKind: "text", messageId: "m5", turn: 1, step: 5, text: "e" });
-		await settle(3);
-		assert.ok(callLlmCount > beforeTrial, "冷却期后应放行一次试探（重新打 LLM）");
-	} finally { rmSync(root, { recursive: true, force: true }); }
-});
-
-// ───────────────────────── 步骤 2：text/reasoning 双路隔离 ─────────────────────────
-
-const reasoningDraftJson = (summary, extra = {}) =>
-	JSON.stringify({ entries: [{ kind: "r-decision", summary, detail: "", artifacts: [], supersedes: [], confidence: 0.7, ...extra }] });
-
-test("双路：sourceKind 缺失/非法 → 拒入（禁止隐式默认 text）", () => {
-	const h = harness(async () => reasoningDraftJson("x"));
-	try {
-		const missing = h.summarizer.enqueue("s1", { messageId: "m1", turn: 1, step: 1, text: "内容" });
-		assert.equal(missing.queued, false);
-		assert.ok(missing.reason.includes("sourceKind"));
-		assert.equal(h.summarizer.enqueue("s1", { sourceKind: "bogus", messageId: "m2", text: "内容" }).queued, false);
-		assert.equal(h.summarizer.stats().enqueued, 0);
-	} finally { h.cleanup(); }
-});
-
-test("双路：reasoning job 落 reasoning 通道（kind∈REASONING_KINDS），text 账本零污染，purpose 独立", async () => {
-	const purposes = [];
-	const h = harness(async ({ purpose }) => { purposes.push(purpose); return reasoningDraftJson("推理中决定改用连接池"); });
-	try {
-		h.summarizer.enqueue("s1", { sourceKind: "reasoning", messageId: "rm1", turn: 1, step: 1, text: "思考块原文…" });
+		h.summarizer.enqueue("s1", { sourceKind: "reasoning", messageId: "rm1", turn: 1, step: 1, drafts: [markDraft("推理中决定改用连接池", "r-decision")] });
 		await h.summarizer.flush();
+		assert.equal(callCount, 0, "reasoning 无候选窗口，不调 LLM");
 		const rEntries = h.store.readReasoningEntries("s1");
 		assert.equal(rEntries.length, 1);
 		assert.equal(rEntries[0].kind, "r-decision");
@@ -502,7 +521,6 @@ test("双路：reasoning job 落 reasoning 通道（kind∈REASONING_KINDS），
 		assert.equal(h.store.readEntries("s1").length, 0, "reasoning 提炼不得进入 text 正式结论账本");
 		assert.equal(existsSync(h.store.paths.reasoningJsonl("s1")), true);
 		assert.equal(existsSync(h.store.paths.jsonl("s1")), false, "text 账本文件不应被创建");
-		assert.ok(purposes.includes("semantic-watcher/reasoning-draft"), `purposes=${purposes.join(",")}`);
 		assert.equal(h.summarized.length, 1);
 		assert.equal(h.summarized[0].channel, "reasoning");
 		const wm = h.store.loadWatermark("s1", "reasoning");
@@ -515,13 +533,10 @@ test("双路：reasoning job 落 reasoning 通道（kind∈REASONING_KINDS），
 });
 
 test("双路：candidates 只读本通道——reasoning 与 text 同文不判跨通道重复", async () => {
-	const h = harness(async () => reasoningDraftJson("完全相同的一句话内容XYZ"));
+	const h = harness(async () => '{"novelty":"new"}');
 	try {
-		const seeded = h.store.appendEntry("s1", {
-			turn: 0, step: 0, kind: "finding", summary: "完全相同的一句话内容XYZ", novelty: "new"
-		}, "text");
-		assert.equal(seeded.ok, true);
-		h.summarizer.enqueue("s1", { sourceKind: "reasoning", messageId: "rm1", turn: 1, step: 1, text: "思考…" });
+		seed(h, "s1", "完全相同的一句话内容XYZ", "text");
+		h.summarizer.enqueue("s1", { sourceKind: "reasoning", messageId: "rm1", turn: 1, step: 1, drafts: [markDraft("完全相同的一句话内容XYZ", "r-decision")] });
 		await h.summarizer.flush();
 		const r = h.store.readReasoningEntries("s1");
 		assert.equal(r.length, 1);
@@ -530,10 +545,10 @@ test("双路：candidates 只读本通道——reasoning 与 text 同文不判�
 	} finally { h.cleanup(); }
 });
 
-test("双路：reasoning 返回 text 通道 kind（finding）→ 丢弃，推 reasoning 水位但无 entry/无回调", async () => {
-	const h = harness(async () => draftJson("被禁止的事实结论")); // finding 不属于 REASONING_KINDS
+test("双路：reasoning 携带 text 通道 kind（finding）→ 过滤为空，推 reasoning 水位但无 entry/无回调", async () => {
+	const h = harness(async () => '{"novelty":"new"}');
 	try {
-		h.summarizer.enqueue("s1", { sourceKind: "reasoning", messageId: "rm1", turn: 1, step: 1, text: "思考…" });
+		h.summarizer.enqueue("s1", { sourceKind: "reasoning", messageId: "rm1", turn: 1, step: 1, drafts: [markDraft("被禁止的事实结论", "finding")] });
 		await h.summarizer.flush();
 		assert.equal(h.store.readReasoningEntries("s1").length, 0);
 		assert.equal(h.store.readEntries("s1").length, 0);
@@ -543,68 +558,59 @@ test("双路：reasoning 返回 text 通道 kind（finding）→ 丢弃，推 re
 	} finally { h.cleanup(); }
 });
 
-test("双路：reasoning 空文本拒入（与 text 一致）", () => {
-	const h = harness(async () => reasoningDraftJson("x"));
+test("双路调度：reasoning 积压不饿死 text（并发=1 轮转，text 被持续服务）", async () => {
+	const h = harness(async () => '{"novelty":"new","duplicate_of":null}');
 	try {
-		assert.equal(h.summarizer.enqueue("s1", { sourceKind: "reasoning", messageId: "rm1", text: "   " }).queued, false);
-		assert.equal(h.summarizer.stats().byChannel.reasoning.enqueued, 0);
+		for (let i = 1; i <= 4; i += 1) h.summarizer.enqueue("s1", { sourceKind: "reasoning", messageId: `r${i}`, turn: 1, step: i, drafts: [markDraft(`推理调度点${i}`, "r-decision")] });
+		h.summarizer.enqueue("s1", markJob("t1", 10, "text 调度结论A"));
+		h.summarizer.enqueue("s1", markJob("t2", 11, "text 调度结论B"));
+		await h.summarizer.flush();
+		assert.equal(h.store.readEntries("s1").length, 2, "两条 text 都必须被处理（未被 reasoning 积压饿死）");
+		assert.equal(h.store.readReasoningEntries("s1").length, 4);
 	} finally { h.cleanup(); }
 });
 
 test("双路熔断隔离：reasoning 连续降级熔断后，text 路 stats 正常且仍打 LLM", async () => {
 	let textCalls = 0;
-	const root = mkdtempSync(join(tmpdir(), "dsw-circ2-"));
+	const h = harness(async ({ purpose }) => {
+		if (String(purpose).includes("reasoning")) throw new Error("reasoning llm down");
+		textCalls += 1;
+		return '{"novelty":"new","duplicate_of":null}';
+	});
 	try {
-		const events = [];
-		const store = createJourneyStore({ root, emit: (n, p) => events.push({ n, p }), log: () => {} });
-		const sm = createSummarizer({
-			store, emit: (n, p) => events.push({ n, p }), log: () => {},
-			getSettings: () => ({ ...DEFAULT_SETTINGS }),
-			callLlm: async ({ purpose }) =>
-				String(purpose).includes("reasoning") ? "不是 JSON" : (() => { textCalls += 1; return draftJson("text 路结论"); })()
-		});
+		seed(h, "s1", "text 熔断隔离种子", "text");
+		seed(h, "s1", "reasoning 熔断隔离种子", "reasoning", "r-decision");
 		for (let i = 1; i <= 3; i += 1) {
-			sm.enqueue("s1", { sourceKind: "reasoning", messageId: `r${i}`, turn: 1, step: i, text: `思考${i}` });
-			await settle(3);
+			h.summarizer.enqueue("s1", { sourceKind: "reasoning", messageId: `r${i}`, turn: 1, step: i, drafts: [markDraft(`推理熔断路第${i}条`, "r-decision")] });
+			await settle(4);
 		}
-		const rStats = sm.stats().byChannel.reasoning;
+		const rStats = h.summarizer.stats().byChannel.reasoning;
 		assert.ok(rStats.degraded >= 3, `reasoning degraded=${rStats.degraded} 应≥3`);
-		sm.enqueue("s1", { sourceKind: "reasoning", messageId: "r4", turn: 1, step: 4, text: "思考4" });
-		await settle(3);
-		sm.enqueue("s1", { sourceKind: "text", messageId: "t1", turn: 1, step: 1, text: "正式输出" });
-		await settle(3);
-		const tStats = sm.stats().byChannel.text;
+		// r4 冷却期内短路
+		h.summarizer.enqueue("s1", { sourceKind: "reasoning", messageId: "r4", turn: 1, step: 4, drafts: [markDraft("推理熔断路第4条", "r-decision")] });
+		await settle(4);
+		// text 路不受 reasoning 熔断影响
+		h.summarizer.enqueue("s1", markJob("t1", 1, "text 熔断隔离正常结论"));
+		await settle(4);
+		const tStats = h.summarizer.stats().byChannel.text;
 		assert.equal(tStats.degraded, 0, "text 路降级数应为 0");
 		assert.equal(tStats.processed, 1, "text 路正常处理 1 条");
 		assert.ok(textCalls >= 1, "text 路仍应实际调用 LLM");
-		assert.equal(store.readEntries("s1").length, 1, "text 账本正常落 1 条");
-		assert.equal(store.readReasoningEntries("s1").length, 0, "reasoning 账本无 entry（全降级）");
-	} finally { rmSync(root, { recursive: true, force: true }); }
+		assert.equal(h.store.readEntries("s1").length, 2, "text 账本：种子 1 + 正常 1");
+		assert.equal(h.store.readReasoningEntries("s1").length, 1, "reasoning 账本仅种子（其余全降级）");
+	} finally { h.cleanup(); }
 });
 
 test("双路：reasoning 降级 gap 只进 reasoning 账本，不污染 text 集合", async () => {
-	const h = harness(async () => "仍然不是 JSON");
+	const h = harness(async () => { throw new Error("reasoning llm down"); });
 	try {
-		h.summarizer.enqueue("s1", { sourceKind: "reasoning", messageId: "rm1", turn: 1, step: 1, text: "思考…" });
+		seed(h, "s1", "reasoning gap 隔离种子", "reasoning", "r-decision");
+		h.summarizer.enqueue("s1", { sourceKind: "reasoning", messageId: "rm1", turn: 1, step: 1, drafts: [markDraft("推理降级隔离结论", "r-decision")] });
 		await h.summarizer.flush();
 		assert.equal(h.summarizer.stats().byChannel.reasoning.degraded, 1);
 		assert.equal(existsSync(h.store.paths.jsonl("s1")), false, "text 主账本文件不应被创建（gap 也不进）");
 		const raw = readFileSync(h.store.paths.reasoningJsonl("s1"), "utf8").trim().split("\n").map(JSON.parse);
 		assert.equal(raw[raw.length - 1].type, "gap");
 		assert.equal(raw[raw.length - 1].channel, "reasoning");
-	} finally { h.cleanup(); }
-});
-
-test("双路调度：reasoning 积压不饿死 text（并发=1 轮转，text 被持续服务）", async () => {
-	let seq = 0;
-	const h = harness(async ({ purpose }) =>
-		String(purpose).includes("reasoning") ? reasoningDraftJson(`推理点${++seq}`) : draftJson(`结论${++seq}`));
-	try {
-		for (let i = 1; i <= 4; i += 1) h.summarizer.enqueue("s1", { sourceKind: "reasoning", messageId: `r${i}`, turn: 1, step: i, text: `思考${i}` });
-		h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "t1", turn: 1, step: 10, text: "结论A" });
-		h.summarizer.enqueue("s1", { sourceKind: "text", messageId: "t2", turn: 1, step: 11, text: "结论B" });
-		await h.summarizer.flush();
-		assert.equal(h.store.readEntries("s1").length, 2, "两条 text 都必须被处理（未被 reasoning 积压饿死）");
-		assert.equal(h.store.readReasoningEntries("s1").length, 4);
 	} finally { h.cleanup(); }
 });

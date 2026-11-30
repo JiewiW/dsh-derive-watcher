@@ -31,7 +31,8 @@ function harness(overrides = {}) {
 		// 本文件只测 cot-anchor 软切通道；enableStall2Deny 默认已改为 true，
 		// 不显式关掉会额外走 L2 denyToolCategory 分支（未注入服务 → 多一条 execution-unavailable），
 		// 污染「受理成功不降级」类断言。deny 通道由 stall.test.js 专测。
-		getSettings: () => ({ ...DEFAULT_SETTINGS, enableStall2Deny: false, ...(overrides.settings ?? {}) }),
+		// v0.5.0 默认阈值已重标定 2/3/5；本文件按旧口径钉定 3/6/10，保持 runToLevel2 的 3+3 计数不变。
+		getSettings: () => ({ ...DEFAULT_SETTINGS, stall1Steps: 3, stall2Steps: 6, stall3Steps: 10, enableStall2Deny: false, ...(overrides.settings ?? {}) }),
 		getL2: overrides.getL2 ?? null,
 		getCotAnchor: overrides.getCotAnchor ?? null,
 		writeHandoff: overrides.writeHandoff ?? null
@@ -44,7 +45,7 @@ const stalls = (events) => events.filter((e) => e.n === EVT.STALL);
 const unavailable = (events) => events.filter((e) => e.n === EVT.EXECUTION_UNAVAILABLE);
 const interventions = (events) => events.filter((e) => e.n === EVT.INTERVENTION);
 
-/** 跑到 stall-2：默认阈值 t1=3/t2=6/t3=10，先 3 条升 level 1，再 3 条升 level 2。 */
+/** 跑到 stall-2：harness 钉定 t1=3/t2=6/t3=10（v0.5.0 默认 2/3/5，此处按旧口径），先 3 条升 level 1，再 3 条升 level 2。 */
 const runToLevel2 = (controller, sessionId = "s1") => {
 	controller.onEntries(sessionId, [semDup(1), semDup(2), semDup(3)]);
 	return controller.onEntries(sessionId, [semDup(4), semDup(5), semDup(6)]);
