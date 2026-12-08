@@ -26,19 +26,23 @@ DeepSeek Harness（DSH）插件。观察 agent 会话的语义进展：以 `subt
 
 **三级停滞响应与静默中断**：重复累积到不同级别，分别注入警示、请求上层拒读某类工具、请求硬终止本步并写交接账本。回合被步级上限、输出长度上限或运行时错误打断且未形成面向用户的结论时，可识别并按设置决定是否在原窗口续跑；动作分四档，默认只检测并告警、不发任何消息，另有冷却、每会话次数预算、进展校验、错误码排除等安全闸，真人接管永远优先。
 
+v0.6.0 起，静默中断不再「见 blocked 就救」：**另一个插件按设计主动否决的回合不续跑**。内核 `agent/pre-step` 返回 `reject` 时会落 `turn/end blocked` 但一个 step 都不开，这属于「主动截止」而非「静默中断」，判据是本回合是否真的开过 step。同时：宿主注入的 `time-context` / `agent-instructions` / `skill-catalog` 等不再被误判为「真人接管」（否则会把终态与续跑预算一起清掉）；会话记录的空闲回收（TTL）不再解除已升级的终态、不再清零已用预算；后台工作台会话（cwd 命中 `silentAbortExcludeCwdKeywords`，默认 `aik_auto_memory_use`）整体不参与检测与续跑；限流类错误码（429 / QUOTA 等）默认不重试。
+
 右侧栏「语义监视」把以上痕迹合并为一条纵向时间线：账本条目、干预受理结果、折叠产出、总结跳过的原因、每步观察按时间倒序列出，可展开看细节。宿主侧另有两个只读路由供面板取数。
 
 ## 安装
 
 ```sh
-dsh plugin --profile <你的profile> add github:JiewiW/dsh-derive-watcher#v0.5.1
+dsh plugin --profile <你的profile> add github:JiewiW/dsh-derive-watcher#v0.6.0
 ```
 
 零第三方运行时依赖。账本默认落在 `~/.dsh/storages/semantic-watcher/`（设置项 `storagePath` 可改）。
 
 ## 设置
 
-设置页按用途分七组：总开关 / 生成小结 / 塞回上下文 / 判断新旧内容 / 发现卡死 / 文件存放 / 静默中断。运行时经 `GET/POST /plugins/derive-watcher/settings` 读写，GET 返回完整 schema。每项在页面内有说明，键名与默认值以设置页和源码为准。总开关组的 `enableSubtodoSemantic`（默认开）控制是否以 `subtodo_mark` 打点为唯一语义源：关闭后 mark 不入结论账本，观察记录照旧。
+设置页按用途分七组：总开关 / 生成小结 / 塞回上下文 / 判断新旧内容 / 发现卡死 / 文件存放 / 静默中断。运行时经 `GET/POST /plugins/derive-watcher/settings` 读写，GET 返回完整 schema。每项在页面内有说明，键名与默认值以设置页和源码为准。共 46 项。
+
+「静默中断」组的关键项：`silentAbortAction`（默认 `notify` 只告警，要自动续跑需显式切到 `followup`）、`maxAutoResumePerSession`（每会话续跑硬顶，真人接管才清零）、`progressMinSteps`（续跑回合算「有进展」的步数下限）、`errorNoRetryCodes`（默认含鉴权与限流类）、`silentAbortExcludeCwdKeywords`（v0.6.0 新增，命中的工作目录整体不参与续跑）。总开关组的 `enableSubtodoSemantic`（默认开）控制是否以 `subtodo_mark` 打点为唯一语义源：关闭后 mark 不入结论账本，观察记录照旧。
 
 账本事件与载荷样例见 [docs/events.md](docs/events.md)。
 

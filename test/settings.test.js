@@ -11,8 +11,8 @@ import {
 	applyRuntimeSettings, applyRuntimeSettingsLenient, firstRunGuards, makeSettingsStore
 } from "../lib/settings.js";
 
-test("DEFAULT_SETTINGS：45 键全量与首发态（含小结模型/超时三键）", () => {
-	assert.equal(Object.keys(DEFAULT_SETTINGS).length, 45);
+test("DEFAULT_SETTINGS：46 键全量与首发态（含小结模型/超时三键；v0.6.0 增 silentAbortExcludeCwdKeywords）", () => {
+	assert.equal(Object.keys(DEFAULT_SETTINGS).length, 46);
 	assert.equal(DEFAULT_SETTINGS.enableJourney, true);
 	assert.equal(DEFAULT_SETTINGS.enableInjection, true);
 	assert.equal(DEFAULT_SETTINGS.enableSubtodoSemantic, true); // v0.5.0：subtodo_mark 唯一语义源默认开
@@ -43,14 +43,16 @@ test("DEFAULT_SETTINGS：45 键全量与首发态（含小结模型/超时三键
 	assert.equal(DEFAULT_SETTINGS.maxAutoResumePerSession, 3);
 	assert.equal(DEFAULT_SETTINGS.cooldownMs, 15000);
 	assert.equal(DEFAULT_SETTINGS.progressMinSteps, 3);
-	assert.deepEqual(DEFAULT_SETTINGS.errorNoRetryCodes, ["401", "403", "signed-out"]);
+	// v0.6.0：默认清单补入限流类（429/QUOTA 等）——限流时立刻重试是最没意义的动作。
+	assert.deepEqual(DEFAULT_SETTINGS.errorNoRetryCodes, ["401", "403", "signed-out", "429", "QUOTA", "rate_limit", "quota_exceeded"]);
 	assert.equal(DEFAULT_SETTINGS.concludingTextMinLen, 200);
 	assert.equal(DEFAULT_SETTINGS.zombieSilentMs, 120000);
 	assert.ok(DEFAULT_SETTINGS.stall1Steps < DEFAULT_SETTINGS.stall2Steps && DEFAULT_SETTINGS.stall2Steps < DEFAULT_SETTINGS.stall3Steps);
 });
 
 test("SETTINGS_SCHEMA 覆盖全部键（GET 返回 schema 的内容保证）", () => {
-	assert.equal(SETTINGS_SCHEMA.length, 45);
+	// v0.6.0：新增 silentAbortExcludeCwdKeywords（C9 工作台会话排除），45 → 46。
+	assert.equal(SETTINGS_SCHEMA.length, 46);
 	for (const key of Object.keys(DEFAULT_SETTINGS)) {
 		assert.ok(SETTINGS_SCHEMA.some((c) => c.key === key), `schema 缺键 ${key}`);
 	}

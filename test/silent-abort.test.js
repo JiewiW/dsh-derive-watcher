@@ -53,10 +53,23 @@ test("T1 classifyTurnEnd：blocked+toolUse+59 步 → interrupt/high（计划书
 	assert.equal(verdict.reasonKind, "blocked");
 });
 
-test("T1 classifyTurnEnd：blocked+0-step（无 assistant 消息）→ interrupt/low（G5 兜底档）", () => {
+test("T1 classifyTurnEnd：blocked+0-step → exclude（v0.6.0 D9：pre-step 主动否决，不是静默中断）", () => {
+	// 内核 agent/pre-step 返回 kind:'reject' 时落 turn/end blocked 且这一步根本不开
+	// （宿主文档：A rejected decision or empty first batch opens no step）。
+	// 这类 blocked 是另一个插件按设计主动截止，续跑只会生产复读 —— 必须 exclude。
 	const verdict = classifyTurnEnd({ reasonKind: "blocked", stopReason: "unknown", turnEndStepCount: null });
-	assert.equal(verdict.outcome, "interrupt");
+	assert.equal(verdict.outcome, "exclude");
 	assert.equal(verdict.confidence, "low");
+});
+
+test("T1 classifyTurnEnd：blocked+stepOpened=false → exclude（D9 显式判据优先于步数推断）", () => {
+	const verdict = classifyTurnEnd({ reasonKind: "blocked", stopReason: "unknown", stepOpened: false, turnEndStepCount: 7 });
+	assert.equal(verdict.outcome, "exclude");
+});
+
+test("T1 classifyTurnEnd：blocked+stepOpened=true → interrupt（真中断照常冷却）", () => {
+	const verdict = classifyTurnEnd({ reasonKind: "blocked", stopReason: "toolUse", stepOpened: true, turnEndStepCount: 2 });
+	assert.equal(verdict.outcome, "interrupt");
 });
 
 test("T1 classifyTurnEnd：max-tokens → interrupt（D2-①/D4 直接允许）", () => {
