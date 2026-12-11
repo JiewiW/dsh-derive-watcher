@@ -2,6 +2,15 @@
 
 本文件记录 dsh-derive-watcher 的所有重要变更。
 
+## v0.6.2 — 旅程注入帧改判为 latest
+
+- `INJECTION_SOURCE` 的 `form` 由 `protected` 改为 **`latest`**：旅程注入是滚动快照，
+  最新一条代表当前累积视图，旧帧被新快照取代后可压；不再让每一次历史注入都成为
+  不可压屏障。账本持久化在磁盘，旧条目仍可由后续注入与面板追溯。
+- 新增 `RESUME_SOURCE`（`form: "all"`）供静默中断续跑/僵死 followup 使用；与旅程注入
+  分通道，避免续跑消息抢占 latest 族的唯一守卫位。
+- `test/assemble.test.js` 的 pre-step 注入断言改为 `source.form === "latest"`。
+
 ## v0.6.1 — 注入帧对齐 billion-context `source.form` 规范
 
 - 新增 `INJECTION_SOURCE = { ...PLUGIN_SOURCE, form: "protected" }`，旅程注入与静默中断

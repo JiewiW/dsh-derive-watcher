@@ -33,7 +33,7 @@ v0.6.0 起，静默中断不再「见 blocked 就救」：**另一个插件按�
 ## 安装
 
 ```sh
-dsh plugin --profile <你的profile> add github:JiewiW/dsh-derive-watcher#v0.6.1
+dsh plugin --profile <你的profile> add github:JiewiW/dsh-derive-watcher#v0.6.2
 ```
 
 零第三方运行时依赖。账本默认落在 `~/.dsh/storages/semantic-watcher/`（设置项 `storagePath` 可改）。

@@ -1,6 +1,6 @@
 {
   "name": "dsh-derive-watcher",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "语义监视者（L3）：以 subtodo_mark 打点为唯一语义源的会话语义旅程账本、新颖性判定、里程碑折叠、上下文注入、三级语义停滞响应，以及右侧栏干预时间线（timeline）。",
   "keywords": [
     "dsh",
