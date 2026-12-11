@@ -2,6 +2,13 @@
 
 本文件记录 dsh-derive-watcher 的所有重要变更。
 
+## v0.6.1 — 注入帧对齐 billion-context `source.form` 规范
+
+- 新增 `INJECTION_SOURCE = { ...PLUGIN_SOURCE, form: "protected" }`，旅程注入与静默中断
+  续跑消息改用它；`PLUGIN_SOURCE` 保持只承载身份，内部 LLM 请求的 source 不被打上
+  注入语义。缺省虽同样按 `protected` 兜底，但显式声明才符合 `docs/form-spec.md`。
+- `test/assemble.test.js` 的 pre-step 注入用例新增 `source.form === "protected"` 断言。
+
 ## v0.6.0 — 修复后台中枢会话的静默中断空转环
 
 ### 背景（实证事故）

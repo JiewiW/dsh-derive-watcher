@@ -289,6 +289,7 @@ test("agent/pre-step：enableInjection=true 时注入组装文本（来源 plugi
 	const injected = decision.messages[0];
 	assert.equal(injected.source?.kind, "plugin:dsh-derive-watcher");
 	assert.equal(injected.source?.plugin, "dsh-derive-watcher");
+	assert.equal(injected.source?.form, "protected", "累积历史注入须声明 form=protected（billion-context 规范）");
 	const text = injected.content?.[0]?.text ?? "";
 	assert.ok(text.includes("j_0001"), "含早前结论");
 	assert.ok(!text.includes("seed-3") || !text.includes("第3步"), "排除最近步的结论不注入");
