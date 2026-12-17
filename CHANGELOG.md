@@ -1,4 +1,8 @@
 # Changelog
+## v0.6.4 — 更名同步（无行为改动）
+
+- 文档：全文把旧名 `billion-context` 统一为 `dsh-proactive-compaction`。仅注释/文档/测试断言改动。
+
 
 本文件记录 dsh-derive-watcher 的所有重要变更。
 
@@ -11,7 +15,7 @@
   分通道，避免续跑消息抢占 latest 族的唯一守卫位。
 - `test/assemble.test.js` 的 pre-step 注入断言改为 `source.form === "latest"`。
 
-## v0.6.1 — 注入帧对齐 billion-context `source.form` 规范
+## v0.6.1 — 注入帧对齐 dsh-proactive-compaction `source.form` 规范
 
 - 新增 `INJECTION_SOURCE = { ...PLUGIN_SOURCE, form: "protected" }`，旅程注入与静默中断
   续跑消息改用它；`PLUGIN_SOURCE` 保持只承载身份，内部 LLM 请求的 source 不被打上
